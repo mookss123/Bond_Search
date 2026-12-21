@@ -18,7 +18,7 @@ TZ_OFFSET  = timezone(timedelta(hours=8))
 MONTH_NAMES = ["Jan","Feb","Mar","Apr","May","Jun",
                "Jul","Aug","Sep","Oct","Nov","Dec"]
 DISPLAY_COLS = [
-    "ISIN", "名稱", "Last Price", "Coupon (%)", "Yield (%)",
+    "ISIN", "名稱", "Last Price", "Price Date", "Coupon (%)", "Yield (%)",
     "Maturity Date", "First Interest Pay Date",
     "Interest Payment Cycle", "Coupon Months",
     "Issue Currency", "Min. Investment Amount", "Min. Tradeable Unit",
@@ -128,17 +128,99 @@ def get_price_history(isin, start, end, mic="XFRA"):
             if attempt == 1: raise
     return {}
 
+def _find_key(obj, needle, depth=0):
+    """遞迴找第一個 key 名稱包含 needle（不分大小寫）且有值的欄位"""
+    if depth > 5: return None
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if needle in str(k).lower() and v not in (None, "", [], {}):
+                return v
+        for v in obj.values():
+            hit = _find_key(v, needle, depth+1)
+            if hit is not None: return hit
+    elif isinstance(obj, list):
+        for v in obj:
+            hit = _find_key(v, needle, depth+1)
+            if hit is not None: return hit
+    return None
+
+PRICE_KEYS = ("lastPrice", "close", "closingPrice", "closingPricePrevTradingDay",
+              "price", "bidPrice", "bid")
+
+def _extract_price(obj, depth=0):
+    """從任意回傳格式中找出第一個數字型價格"""
+    if depth > 5: return None
+    if isinstance(obj, dict):
+        for k in PRICE_KEYS:
+            v = obj.get(k)
+            if isinstance(v, dict):            # e.g. {"value": 98.5}
+                v = v.get("value") or v.get("price")
+            try:
+                f = float(v)
+                if f > 0: return f
+            except (TypeError, ValueError):
+                pass
+        for v in obj.values():
+            hit = _extract_price(v, depth+1)
+            if hit is not None: return hit
+    elif isinstance(obj, list):
+        for v in obj:
+            hit = _extract_price(v, depth+1)
+            if hit is not None: return hit
+    return None
+
+def _history_rows(data):
+    """price_history 的列：原本在 data，若格式改了就找第一個含 close 的 list"""
+    if not isinstance(data, dict): return []
+    rows = data.get("data")
+    if isinstance(rows, list) and rows: return rows
+    for v in data.values():
+        if isinstance(v, list) and v and isinstance(v[0], dict) and "close" in v[0]:
+            return v
+    return []
+
 def get_last_price(isin):
-    """最近 10 天取最新 Close"""
+    """回傳 (價格, 日期/來源)。
+    依序嘗試：即時報價端點 → 近 10 天成交 → 近 120 天成交。
+    債券在法蘭克福常常好幾週沒成交，只看 10 天就會是空的。"""
+    errors = []
+    for path in ("/v1/data/price_information/single", "/v1/data/quote_box/single"):
+        try:
+            p = _extract_price(_get(path, {"isin": isin, "mic": "XFRA"}, timeout=15))
+            if p is not None:
+                return p, "quote"
+        except Exception as e:
+            errors.append(f"{path}: {e}")
+
     today = datetime.now(tz=TZ_OFFSET)
     end   = today.strftime("%Y-%m-%d")
-    start = (today - timedelta(days=10)).strftime("%Y-%m-%d")
-    data  = _get("/v1/data/price_history",
-                 {"isin": isin, "mic": "XFRA", "minDate": start, "maxDate": end,
-                  "limit": 5, "offset": 0}, timeout=20)
-    rows  = data.get("data") or []
-    if not rows: return "—"
-    return sorted(rows, key=lambda r: r.get("date",""), reverse=True)[0].get("close","—")
+    for days in (10, 120):
+        start = (today - timedelta(days=days)).strftime("%Y-%m-%d")
+        try:
+            data = _get("/v1/data/price_history",
+                        {"isin": isin, "mic": "XFRA", "minDate": start, "maxDate": end,
+                         "limit": 500, "offset": 0}, timeout=20)
+        except Exception as e:
+            errors.append(f"price_history: {e}")
+            break
+        rows = [r for r in _history_rows(data) if r.get("close") not in (None, "")]
+        if rows:
+            latest = sorted(rows, key=lambda r: r.get("date",""), reverse=True)[0]
+            return latest.get("close"), str(latest.get("date",""))[:10]
+    return "—", ("; ".join(errors) if errors else "近 120 天無成交")
+
+def subordinated_label(master, bond=None):
+    """master_data 的 subordinated 欄位名稱可能變了：用模糊比對找"""
+    v = _find_key(master, "subordinat")
+    if v is None and bond is not None:
+        v = _find_key(bond, "subordinat")
+    if v is None: return "—"
+    if isinstance(v, dict):
+        v = v.get("translations",{}).get("en") or v.get("originalValue") or v.get("value")
+    s = str(v).strip().lower()
+    if s in ("true", "yes", "ja", "1", "y"):   return True
+    if s in ("false", "no", "nein", "0", "n"): return False
+    return str(v)
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 def _safe(d, *keys, default="—"):
@@ -201,7 +283,13 @@ def build_row(isin, bond, master, trading, interest, last_price):
     cycle_raw  = _safe(interest,"interestPaymentCycle",default={})
     cycle_en   = cycle_raw.get("translations",{}).get("en","") if isinstance(cycle_raw,dict) else ""
     cycle_orig = cycle_raw.get("originalValue","") if isinstance(cycle_raw,dict) else str(cycle_raw)
-    lp = last_price if not isinstance(last_price, dict) else "—"
+    # last_price 是 (price, date) tuple；舊格式或錯誤時是單值/dict
+    price_date = "—"
+    if isinstance(last_price, tuple):
+        lp, price_date = last_price
+    else:
+        lp = last_price if not isinstance(last_price, dict) else "—"
+    if lp == "—": price_date = "—"
     coupon = _safe(master,"cupon")
     try:    yld = round(float(coupon)/float(lp)*100, 4) if lp!="—" and coupon!="—" else "—"
     except: yld = "—"
@@ -209,6 +297,7 @@ def build_row(isin, bond, master, trading, interest, last_price):
         "ISIN":                    isin,
         "名稱":                    _name(bond),
         "Last Price":              lp,
+        "Price Date":              price_date,
         "Coupon (%)":              coupon,
         "Yield (%)":               yld,
         "Maturity Date":           _safe(master,"maturity"),
@@ -218,7 +307,7 @@ def build_row(isin, bond, master, trading, interest, last_price):
         "Issue Currency":          _safe(master,"issueCurrency"),
         "Min. Investment Amount":  _safe(master,"minimumInvestmentAmount"),
         "Min. Tradeable Unit":     _safe(trading,"minimumTradableUnit"),
-        "Subordinated":            _safe(master,"subordinated"),
+        "Subordinated":            subordinated_label(master, bond),
         "Trading Model":           _tr(_safe(trading,"tradingModel",default={})),
     }
 
@@ -288,6 +377,33 @@ st.set_page_config(page_title="Börse Frankfurt Bond Search",
                    page_icon="🏦", layout="wide")
 st.title("🏦 Börse Frankfurt — Bond Search")
 st.caption("資料來源：live.deutsche-boerse.com（延遲 ~15 分鐘）")
+
+# ── API 偵錯（側邊欄）────────────────────────────────────────────────────────
+with st.sidebar.expander("🔧 API 偵錯", expanded=False):
+    st.caption("API 格式改變時用：輸入一個 ISIN，看各端點實際回傳什麼。")
+    dbg_isin = st.text_input("ISIN", value="US049560BE44", key="dbg_isin")
+    if st.button("測試", key="dbg_btn") and dbg_isin.strip():
+        isin_d = dbg_isin.strip()
+        today_d = datetime.now(tz=TZ_OFFSET)
+        probes = [
+            ("master_data_bond", "/v1/data/master_data_bond", {"isin": isin_d}),
+            ("price_information", "/v1/data/price_information/single",
+             {"isin": isin_d, "mic": "XFRA"}),
+            ("quote_box", "/v1/data/quote_box/single", {"isin": isin_d, "mic": "XFRA"}),
+            ("price_history (120d)", "/v1/data/price_history",
+             {"isin": isin_d, "mic": "XFRA",
+              "minDate": (today_d - timedelta(days=120)).strftime("%Y-%m-%d"),
+              "maxDate": today_d.strftime("%Y-%m-%d"), "limit": 5, "offset": 0}),
+        ]
+        for label, path, params in probes:
+            st.markdown(f"**{label}**")
+            try:
+                st.json(_get(path, params, timeout=20), expanded=False)
+            except Exception as e:
+                st.error(str(e))
+        st.markdown("**解析結果**")
+        st.write({"Last Price": get_last_price(isin_d),
+                  "Subordinated": subordinated_label(get_master_data(isin_d))})
 
 # Session state
 for k, v in [("rows",[]), ("cart",[]), ("ph_cache",{}), ("ph_selected",[])]:
@@ -423,7 +539,7 @@ if (do_search and query.strip()) or do_advanced:
                     for f in as_completed({ex.submit(fetch_bond_data,b):b for b in hits}):
                         isin, bond, d = f.result()
                         lp = d.get("price","—")
-                        if isinstance(lp, dict): lp = "—"
+                        if isinstance(lp, dict): lp = ("—", lp.get("_error","—"))
                         rows.append(build_row(
                             isin, bond,
                             d.get("master",{}), d.get("trading",{}),
