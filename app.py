@@ -179,6 +179,19 @@ def _history_rows(data):
             return v
     return []
 
+def _quote_date(resp):
+    """從報價回傳中找報價時間（例如 timestampLastPrice），轉成 YYYY-MM-DD；
+    找不到就用今天日期（報價是即時/延遲 15 分鐘的）"""
+    for needle in ("timestamp", "time", "date"):
+        v = _find_key(resp, needle)
+        m = re.search(r"\d{4}-\d{2}-\d{2}", str(v)) if v is not None else None
+        if m:
+            return m.group(0)
+        if isinstance(v, (int, float)) and v > 1e9:      # epoch 秒或毫秒
+            ts = v / 1000 if v > 1e12 else v
+            return datetime.fromtimestamp(ts, tz=TZ_OFFSET).strftime("%Y-%m-%d")
+    return datetime.now(tz=TZ_OFFSET).strftime("%Y-%m-%d")
+
 def get_last_price(isin):
     """回傳 (價格, 日期/來源)。
     依序嘗試：即時報價端點 → 近 10 天成交 → 近 120 天成交。
@@ -186,9 +199,10 @@ def get_last_price(isin):
     errors = []
     for path in ("/v1/data/price_information/single", "/v1/data/quote_box/single"):
         try:
-            p = _extract_price(_get(path, {"isin": isin, "mic": "XFRA"}, timeout=15))
+            resp = _get(path, {"isin": isin, "mic": "XFRA"}, timeout=15)
+            p = _extract_price(resp)
             if p is not None:
-                return p, "quote"
+                return p, _quote_date(resp)
         except Exception as e:
             errors.append(f"{path}: {e}")
 
