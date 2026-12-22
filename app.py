@@ -631,6 +631,14 @@ if rows:
             sel_years = st.multiselect("到期年份 (Maturity Year)",
                 options=all_years, default=[], key="f_year",
                 placeholder="不限（留空=全部）")
+        f7, f8, _ = st.columns(3)
+        with f7:
+            use_price = st.toggle("只看指定價格以下", value=False, key="f_price_on",
+                help="開啟後，查不到價格的債券也會被隱藏")
+        with f8:
+            price_limit = st.number_input("Last Price 上限（元）",
+                min_value=0.0, max_value=1000.0, value=97.0, step=0.5,
+                format="%.2f", key="f_price", disabled=not use_price)
 
     # 套用篩選
     df = df_all.copy()
@@ -653,6 +661,9 @@ if rows:
         df = df[df["Maturity Date"].apply(
             lambda m: str(m)[:4].isdigit() and int(str(m)[:4]) in sel_years
             if m and str(m) not in ("—","") else False)]
+    # 價格上限篩選（含上限本身；無價格者排除）
+    if use_price:
+        df = df[pd.to_numeric(df["Last Price"], errors="coerce") <= price_limit]
 
     # 排序
     def sort_key(r):
@@ -661,7 +672,8 @@ if rows:
         return (str(r.get("Issue Currency","zzz")),
                 MONTH_NAMES.index(fm) if fm in MONTH_NAMES else 99,
                 str(r.get("Maturity Date","9999")))
-    df_sorted = pd.DataFrame(sorted(df.to_dict("records"), key=sort_key))
+    df_sorted = pd.DataFrame(sorted(df.to_dict("records"), key=sort_key),
+                             columns=df.columns)
 
     # toggle + 計數
     cart_isins = {r["ISIN"] for r in st.session_state.cart}
