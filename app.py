@@ -119,15 +119,46 @@ def get_trading_params(isin):
 def get_interest_widget(isin):
     return _get("/v1/data/interest_rate_widget", {"isin": isin})
 
+def _price_history_api(isin, start, end, mic="XFRA"):
+    """官網「歷史價格」表格的端點（含開高低收與成交量）"""
+    return _get("/v1/data/price_history",
+                {"isin": isin, "mic": mic, "minDate": start, "maxDate": end,
+                 "cleanSplit": "false", "cleanPayout": "false",
+                 "cleanSubscriptionRights": "false",
+                 "limit": 500, "offset": 0}, timeout=25)
+
+def _chart_history_api(isin, start, end, mic="XFRA"):
+    """官網走勢圖的端點（每日收盤價）"""
+    to_ts = lambda d, days: int(datetime.strptime(d, "%Y-%m-%d")
+                                .replace(tzinfo=timezone.utc).timestamp()) + days*86400
+    return _get("/v1/tradingview/lightweight/history/single",
+                {"resolution": "D", "isKeepResolutionForLatestWeeksIfPossible": "false",
+                 "from": to_ts(start, -1), "to": to_ts(end, 2),
+                 "isBidAskPrice": "false", "symbols": f"{mic}:{isin}"}, timeout=25)
+
+def _chart_rows(resp, start, end):
+    """走勢圖格式 [{"quotes": {"timeValuePairs": [{"time", "value"}]}}] → [{"date", "close"}]"""
+    by_date = {}
+    for series in resp if isinstance(resp, list) else [resp]:
+        quotes = series.get("quotes") if isinstance(series, dict) else None
+        for q in (quotes or {}).get("timeValuePairs") or []:
+            if q.get("time") is None or not q.get("value"): continue
+            d = pd.Timestamp(q["time"], unit="s", tz="Europe/Berlin").strftime("%Y-%m-%d")
+            if start <= d <= end: by_date[d] = q["value"]
+    return [{"date": d, "close": c} for d, c in sorted(by_date.items())]
+
 def get_price_history(isin, start, end, mic="XFRA"):
-    for attempt in range(2):
-        try:
-            return _get("/v1/data/price_history",
-                        {"isin": isin, "mic": mic, "minDate": start, "maxDate": end,
-                         "limit": 500, "offset": 0}, timeout=45)
-        except requests.exceptions.Timeout:
-            if attempt == 1: raise
-    return {}
+    """歷史價格。price_history 端點對許多債券回傳空資料，這時改用走勢圖端點"""
+    err = None
+    try:
+        rows = _history_rows(_price_history_api(isin, start, end, mic))
+        if rows: return {"data": rows}
+    except Exception as e:
+        err = e
+    try:
+        return {"data": _chart_rows(_chart_history_api(isin, start, end, mic), start, end)}
+    except Exception as e:
+        raise err or e
 
 def _find_key(obj, needle, depth=0):
     """遞迴找第一個 key 名稱包含 needle（不分大小寫）且有值的欄位"""
@@ -212,9 +243,7 @@ def get_last_price(isin):
     for days in (10, 120):
         start = (today - timedelta(days=days)).strftime("%Y-%m-%d")
         try:
-            data = _get("/v1/data/price_history",
-                        {"isin": isin, "mic": "XFRA", "minDate": start, "maxDate": end,
-                         "limit": 500, "offset": 0}, timeout=20)
+            data = get_price_history(isin, start, end)
         except Exception as e:
             errors.append(f"price_history: {e}")
             break
@@ -230,11 +259,9 @@ def get_price_on(isin, day):
     """指定日的收盤價；當天沒成交就用之前最近一次。
     回傳 {"price", "date"}，或 {"error": 原因}"""
     try:
-        data = _get("/v1/data/price_history",
-                    {"isin": isin, "mic": "XFRA",
-                     "minDate": (day - timedelta(days=HIST_LOOKBACK)).strftime("%Y-%m-%d"),
-                     "maxDate": day.strftime("%Y-%m-%d"),
-                     "limit": 500, "offset": 0}, timeout=20)
+        data = get_price_history(isin,
+                                 (day - timedelta(days=HIST_LOOKBACK)).strftime("%Y-%m-%d"),
+                                 day.strftime("%Y-%m-%d"))
     except Exception:
         return {"error": "歷史價格載入失敗"}
     rows = [(str(r.get("date",""))[:10], _num(r.get("close"))) for r in _history_rows(data)]
@@ -541,20 +568,22 @@ with st.sidebar.expander("🔧 API 偵錯", expanded=False):
     if st.button("測試", key="dbg_btn") and dbg_isin.strip():
         isin_d = dbg_isin.strip()
         today_d = datetime.now(tz=TZ_OFFSET)
+        d_to    = today_d.strftime("%Y-%m-%d")
+        d_from  = (today_d - timedelta(days=30)).strftime("%Y-%m-%d")
+        q       = {"isin": isin_d, "mic": "XFRA"}
         probes = [
-            ("master_data_bond", "/v1/data/master_data_bond", {"isin": isin_d}),
-            ("price_information", "/v1/data/price_information/single",
-             {"isin": isin_d, "mic": "XFRA"}),
-            ("quote_box", "/v1/data/quote_box/single", {"isin": isin_d, "mic": "XFRA"}),
-            ("price_history (120d)", "/v1/data/price_history",
-             {"isin": isin_d, "mic": "XFRA",
-              "minDate": (today_d - timedelta(days=120)).strftime("%Y-%m-%d"),
-              "maxDate": today_d.strftime("%Y-%m-%d"), "limit": 5, "offset": 0}),
+            ("master_data_bond",  lambda: get_master_data(isin_d)),
+            ("price_information", lambda: _get("/v1/data/price_information/single", q)),
+            ("quote_box",         lambda: _get("/v1/data/quote_box/single", q)),
+            ("price_history（近 30 天）", lambda: _price_history_api(isin_d, d_from, d_to)),
+            ("走勢圖（近 30 天）",        lambda: _chart_history_api(isin_d, d_from, d_to)),
+            ("走勢圖（2023-10）",
+             lambda: _chart_history_api(isin_d, "2023-10-01", "2023-10-31")),
         ]
-        for label, path, params in probes:
+        for label, fn in probes:
             st.markdown(f"**{label}**")
             try:
-                st.json(_get(path, params, timeout=20), expanded=False)
+                st.json(fn(), expanded=False)
             except Exception as e:
                 st.error(str(e))
         st.markdown("**解析結果**")
