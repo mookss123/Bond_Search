@@ -224,6 +224,25 @@ def get_last_price(isin):
             return latest.get("close"), str(latest.get("date",""))[:10]
     return "—", ("; ".join(errors) if errors else "近 120 天無成交")
 
+HIST_LOOKBACK = 30   # 指定日沒成交時，最多往前找幾天
+
+def get_price_on(isin, day):
+    """指定日的收盤價；當天沒成交就用之前最近一次。
+    回傳 {"price", "date"}，或 {"error": 原因}"""
+    try:
+        data = _get("/v1/data/price_history",
+                    {"isin": isin, "mic": "XFRA",
+                     "minDate": (day - timedelta(days=HIST_LOOKBACK)).strftime("%Y-%m-%d"),
+                     "maxDate": day.strftime("%Y-%m-%d"),
+                     "limit": 500, "offset": 0}, timeout=20)
+    except Exception:
+        return {"error": "歷史價格載入失敗"}
+    rows = [(str(r.get("date",""))[:10], _num(r.get("close"))) for r in _history_rows(data)]
+    rows = [(d, c) for d, c in rows if c and d <= day.strftime("%Y-%m-%d")]
+    if not rows: return {"error": f"{day} 前 {HIST_LOOKBACK} 天內查無成交價"}
+    d, c = max(rows)
+    return {"price": c, "date": d}
+
 def subordinated_label(master, bond=None):
     """master_data 的 subordinated 欄位名稱可能變了：用模糊比對找"""
     v = _find_key(master, "subordinat")
@@ -414,6 +433,8 @@ def calc_position(row, face, price, slip_pct, today):
     if not price: return {"error": "沒有價格，請手動輸入"}
     mat = _to_date(row.get("Maturity Date"))
     if mat and mat <= today: return {"error": "已到期"}
+    issue = _to_date(row.get("Issue Date"))
+    if issue and issue > today: return {"error": f"{issue} 才發行"}
     coupon = _num(row.get("Coupon (%)"))
     rate, note = (coupon or 0)/100, ""
     if coupon is None: note = "查無票面利率，以零息計算"
@@ -542,7 +563,7 @@ with st.sidebar.expander("🔧 API 偵錯", expanded=False):
 
 # Session state
 for k, v in [("rows",[]), ("cart",[]), ("ph_cache",{}), ("ph_selected",[]),
-             ("cart_inputs",{})]:
+             ("cart_inputs",{}), ("hist_prices",{})]:
     if k not in st.session_state:
         st.session_state[k] = v
 
@@ -990,12 +1011,43 @@ else:
     # ── 購買試算 ─────────────────────────────────────────────────────────
     today = datetime.now(tz=TZ_OFFSET).date()
     st.markdown("#### 🧮 購買試算")
-    s1, s2 = st.columns([1,4])
+    s1, s2, s3 = st.columns([1, 1.6, 2.4])
     with s1:
         slip_pct = st.number_input("台灣滑價 (%)", 0.0, 20.0, 3.0, 0.1, key="slip_pct")
     with s2:
-        st.caption(f"購買日：**{today}**（今天）。真實成本 = 面額×價格 + 滑價（價格的 {slip_pct:g}%）+ 前手息。"
-                   "價格可改成券商報價（若報價已含滑價，請把滑價設為 0）。")
+        hist_day = st.date_input("歷史價格日期（留空 = 最新價格）", value=None,
+                                 min_value=date(2000,1,1), max_value=today,
+                                 format="YYYY/MM/DD", key="hist_day")
+    with s3:
+        as_of = st.toggle("前手息、殖利率也以該日為購買日", value=True, key="hist_as_of",
+                          disabled=not hist_day,
+                          help="關閉時只有價格用歷史日期，前手息與殖利率仍以今天計算")
+    buy_day = hist_day if hist_day and as_of else today
+
+    # 選了歷史日期：一次抓購物車全部債券的價格（抓過的會記住）
+    hist_prices = st.session_state.hist_prices
+    if hist_day:
+        need = [r["ISIN"] for r in cart if (r["ISIN"], hist_day) not in hist_prices]
+        if need:
+            with st.spinner(f"載入 {hist_day} 的價格..."):
+                with ThreadPoolExecutor(max_workers=5) as ex:
+                    for isin, res in zip(need, ex.map(lambda i: get_price_on(i, hist_day), need)):
+                        hist_prices[(isin, hist_day)] = res
+        failed = [r["ISIN"] for r in cart if "error" in hist_prices[(r["ISIN"], hist_day)]]
+        if failed:
+            def retry_hist(isins, day):
+                for i in isins:
+                    st.session_state.hist_prices.pop((i, day), None)
+                    if st.session_state.get(f"calc_price_{i}_{day}") is None:
+                        st.session_state.pop(f"calc_price_{i}_{day}", None)
+                        st.session_state.cart_inputs.get(i, {}).get("prices", {}).pop(str(day), None)
+            w1, w2 = st.columns([4,1])
+            w1.warning(f"有 {len(failed)} 筆抓不到 {hist_day} 的價格，可手動輸入。")
+            w2.button("🔄 重新抓取", on_click=retry_hist, args=(failed, hist_day),
+                      use_container_width=True)
+    st.caption(f"價格：**{hist_day or '最新'}**　|　購買日：**{buy_day}**。"
+               f"真實成本 = 面額×價格 + 滑價（價格的 {slip_pct:g}%）+ 前手息。"
+               "價格可改成券商報價（若報價已含滑價，請把滑價設為 0）。")
 
     calc_w   = [3, 1.7, 1.4, 1.5, 1.3, 1.3, 1.6, 1.4, 1.2, 1.2]
     calc_hdr = ["債券", "面額", "價格", "債券成本", "滑價", "前手息",
@@ -1007,10 +1059,17 @@ else:
     calc_rows = []
     for r in cart:
         isin  = r["ISIN"]
-        saved = inputs.setdefault(isin, {"face": 0.0, "price": _num(r.get("Last Price"))})
-        for field in ("face", "price"):
-            if f"calc_{field}_{isin}" not in st.session_state:
-                st.session_state[f"calc_{field}_{isin}"] = saved[field]
+        saved = inputs.setdefault(isin, {})
+        # 每個日期各自記住價格，切換日期不會互相覆蓋
+        hist      = hist_prices[(isin, hist_day)] if hist_day else None
+        basis     = str(hist_day) if hist_day else "latest"
+        prices    = saved.setdefault("prices", {})
+        price_key = f"calc_price_{isin}" + (f"_{hist_day}" if hist_day else "")
+        if f"calc_face_{isin}" not in st.session_state:
+            st.session_state[f"calc_face_{isin}"] = saved.get("face", 0.0)
+        if price_key not in st.session_state:
+            default = hist.get("price") if hist else _num(r.get("Last Price"))
+            st.session_state[price_key] = prices.get(basis, default)
         cur  = str(r.get("Issue Currency","—"))
         mini = _num(r.get("Min. Investment Amount"))
         cols = st.columns(calc_w)
@@ -1019,11 +1078,18 @@ else:
         face  = cols[1].number_input("面額", min_value=0.0, step=1000.0, format="%.0f",
                                      key=f"calc_face_{isin}", label_visibility="collapsed")
         price = cols[2].number_input("價格", min_value=0.0, step=0.1, format="%.3f",
-                                     key=f"calc_price_{isin}", label_visibility="collapsed")
-        inputs[isin] = {"face": face, "price": price}
-        extra = {"ISIN": isin, "面額": face or None, "試算價格": price}
+                                     key=price_key, label_visibility="collapsed")
+        saved["face"], prices[basis] = face, price
+        if hist:
+            price_day = hist.get("date") if price == hist.get("price") else None
+            cols[2].caption("手動輸入" if price and not price_day
+                            else f"{price_day} 收盤" if price_day else hist["error"])
+        else:
+            price_day = r.get("Price Date") if price == _num(r.get("Last Price")) else None
+        extra = {"ISIN": isin, "購買日": str(buy_day), "面額": face or None,
+                 "試算價格": price, "試算價格日期": price_day or "手動輸入" if price else None}
         if face:
-            pos = calc_position(r, face, price, slip_pct, today)
+            pos = calc_position(r, face, price, slip_pct, buy_day)
             if "error" in pos:
                 cols[3].markdown(f"⚠️ {pos['error']}")
             else:
@@ -1052,7 +1118,7 @@ else:
         if len(positions) > 1:
             st.caption("不同幣別分開加總，未做匯率換算。")
         for cur, plist in positions.items():
-            t  = sum_positions(plist, today)
+            t  = sum_positions(plist, buy_day)
             pc = lambda v: "—" if v is None else f"{v:.2f}%"
             m  = st.columns(5)
             m[0].metric(f"總成本 ({cur})", f"{t['total']:,.2f}")
