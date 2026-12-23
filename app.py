@@ -592,7 +592,7 @@ with st.sidebar.expander("🔧 API 偵錯", expanded=False):
 
 # Session state
 for k, v in [("rows",[]), ("cart",[]), ("ph_cache",{}), ("ph_selected",[]),
-             ("cart_inputs",{}), ("hist_prices",{})]:
+             ("cart_inputs",{}), ("hist_prices",{}), ("cart_removed",None)]:
     if k not in st.session_state:
         st.session_state[k] = v
 
@@ -1024,6 +1024,34 @@ if rows:
 st.divider()
 st.subheader("🛒 購物車")
 cart = st.session_state.cart
+
+def remove_from_cart(isin):
+    ss  = st.session_state
+    idx = next((i for i, r in enumerate(ss.cart) if r["ISIN"] == isin), None)
+    if idx is None: return
+    # 留一份最後移除的項目（含面額、價格）供復原
+    ss.cart_removed = {"row": ss.cart[idx], "idx": idx, "inputs": ss.cart_inputs.pop(isin, {})}
+    ss.cart = ss.cart[:idx] + ss.cart[idx+1:]
+    ss[f"bond_cart_cb_{isin}"] = False      # 取消上方勾選，否則重跑時會被加回來
+    for k in list(ss.keys()):
+        if str(k).startswith((f"calc_face_{isin}", f"calc_price_{isin}")): del ss[k]
+
+def undo_remove():
+    ss, last = st.session_state, st.session_state.cart_removed
+    ss.cart_removed = None
+    if not last: return
+    isin = last["row"]["ISIN"]
+    if any(r["ISIN"] == isin for r in ss.cart): return
+    ss.cart = ss.cart[:last["idx"]] + [last["row"]] + ss.cart[last["idx"]:]
+    ss.cart_inputs[isin] = last["inputs"]
+    ss[f"bond_cart_cb_{isin}"] = True
+
+removed = st.session_state.cart_removed
+if removed and all(r["ISIN"] != removed["row"]["ISIN"] for r in cart):
+    u1, u2 = st.columns([4,1])
+    u1.info(f"已移除 {removed['row']['名稱']}（{removed['row']['ISIN']}）")
+    u2.button("↩️ 復原", key="cart_undo", on_click=undo_remove, use_container_width=True)
+
 if not cart:
     st.caption("尚未加入任何債券，在上方表格打勾即可加入。")
 else:
@@ -1078,9 +1106,9 @@ else:
                f"真實成本 = 面額×價格 + 滑價（價格的 {slip_pct:g}%）+ 前手息。"
                "價格可改成券商報價（若報價已含滑價，請把滑價設為 0）。")
 
-    calc_w   = [3, 1.7, 1.4, 1.5, 1.3, 1.3, 1.6, 1.4, 1.2, 1.2]
+    calc_w   = [3, 1.7, 1.4, 1.5, 1.3, 1.3, 1.6, 1.4, 1.2, 1.2, 0.7]
     calc_hdr = ["債券", "面額", "價格", "債券成本", "滑價", "前手息",
-                "真實成本", "年息", "年殖利率", "到期殖利率"]
+                "真實成本", "年息", "年殖利率", "到期殖利率", "移除"]
     for col, h in zip(st.columns(calc_w), calc_hdr): col.markdown(f"**{h}**")
 
     inputs    = st.session_state.cart_inputs      # 自行保存，避免重新搜尋後輸入值消失
@@ -1104,6 +1132,8 @@ else:
         cols = st.columns(calc_w)
         cols[0].markdown(f"{r['名稱']}  \n`{isin}` {cur}"
                          + (f"・最低 {mini:,.0f}" if mini else ""))
+        cols[10].button("🗑️", key=f"cart_rm_{isin}", help="從購物車移除這筆",
+                        on_click=remove_from_cart, args=(isin,))
         face  = cols[1].number_input("面額", min_value=0.0, step=1000.0, format="%.0f",
                                      key=f"calc_face_{isin}", label_visibility="collapsed")
         price = cols[2].number_input("價格", min_value=0.0, step=0.1, format="%.3f",
@@ -1125,7 +1155,7 @@ else:
                 positions.setdefault(cur, []).append(pos)
                 for col, k in zip(cols[3:8], ("base","slip","accrued","total","annual")):
                     col.write(f"{pos[k]:,.2f}")
-                for col, k in zip(cols[8:], ("cur_yield","ytm")):
+                for col, k in zip(cols[8:10], ("cur_yield","ytm")):
                     col.write("—" if pos[k] is None else f"{pos[k]:.2f}%")
                 msgs = [pos["note"]] if pos["note"] else []
                 if mini and face < mini: msgs.append(f"面額低於最低投資額 {mini:,.0f}")
@@ -1185,4 +1215,5 @@ else:
                 elif str(k).startswith(("calc_face_", "calc_price_")): del st.session_state[k]
             st.session_state.cart = []
             st.session_state.cart_inputs = {}
+            st.session_state.cart_removed = None
         st.button("🗑️ 清空購物車", use_container_width=True, on_click=clear_cart)
