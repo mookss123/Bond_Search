@@ -2,11 +2,12 @@
 Börse Frankfurt Bond Search
 """
 import re
+import calendar
 import streamlit as st
 import requests
 import pandas as pd
 import hashlib
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from io import BytesIO
 from urllib.parse import urlencode
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -316,6 +317,7 @@ def build_row(isin, bond, master, trading, interest, last_price):
         "Yield (%)":               yld,
         "Maturity Date":           _safe(master,"maturity"),
         "First Interest Pay Date": first_pay,
+        "Issue Date":              _safe(master,"issueDate"),
         "Interest Payment Cycle":  cycle_en or cycle_orig or "—",
         "Coupon Months":           calc_coupon_months(first_pay, cycle_en, cycle_orig),
         "Issue Currency":          _safe(master,"issueCurrency"),
@@ -324,6 +326,125 @@ def build_row(isin, bond, master, trading, interest, last_price):
         "Subordinated":            subordinated_label(master, bond),
         "Trading Model":           _tr(_safe(trading,"tradingModel",default={})),
     }
+
+# ── 購買試算 ──────────────────────────────────────────────────────────────────
+def _num(v):
+    """轉成 float；空值、「—」、NaN 都回傳 None"""
+    try: f = float(v)
+    except (TypeError, ValueError): return None
+    return None if pd.isna(f) else f
+
+def _to_date(v):
+    try: return datetime.strptime(str(v)[:10], "%Y-%m-%d").date()
+    except ValueError: return None
+
+def _is_eom(d):
+    return d.day == calendar.monthrange(d.year, d.month)[1]
+
+def _shift_months(d, months, day):
+    y, m = divmod(d.year*12 + d.month - 1 + months, 12)
+    return date(y, m+1, min(day, calendar.monthrange(y, m+1)[1]))
+
+def _uses_30_360(row):
+    """USD 公司債/主權債慣例為 30/360；美國公債與其他幣別用 Act/Act"""
+    return row.get("Issue Currency") == "USD" and not str(row.get("ISIN","")).startswith("US912")
+
+def _accrual_years(start, end, period_start, period_end, freq, thirty360):
+    """start→end 累積了幾年份的利息"""
+    if end <= start: return 0.0
+    if thirty360:
+        d1 = min(start.day, 30)
+        d2 = 30 if (end.day == 31 and d1 == 30) else end.day
+        return ((end.year-start.year)*360 + (end.month-start.month)*30 + d2 - d1) / 360
+    return (end - start).days / (period_end - period_start).days / freq
+
+def coupon_plan(row, today):
+    """推算配息時程。回傳 (起息日, 前手息年數, [(未來配息日, 該期利息年數)])；
+    資料不足以推算時回傳 None"""
+    months = [m for m in str(row.get("Coupon Months","")).split(", ") if m in MONTH_NAMES]
+    first, mat = _to_date(row.get("First Interest Pay Date")), _to_date(row.get("Maturity Date"))
+    issue = _to_date(row.get("Issue Date"))
+    if not months or not (first or mat): return None
+    freq, step = len(months), 12 // len(months)
+
+    # 以到期日回推；到期日不在配息月份上時才改用首次配息日
+    anchor = mat if mat and (not first or (mat.month-first.month) % step == 0) else first
+    day    = 31 if _is_eom(anchor) and (not first or _is_eom(first)) else anchor.day
+    grid   = lambda i: _shift_months(anchor, i*step, day)
+    thirty = _uses_30_360(row)
+
+    if first and today < first:            # 還沒配過第一次息：從發行日起算
+        k = ((first.year-anchor.year)*12 + first.month-anchor.month) // step - 2
+        while grid(k+1) < first - timedelta(days=10): k += 1
+        start = issue or grid(k)
+    else:
+        k = ((today.year-anchor.year)*12 + today.month-anchor.month) // step + 1
+        while grid(k) > today: k -= 1
+        start = max(grid(k), issue) if issue else grid(k)
+
+    accrued = _accrual_years(start, today, grid(k), grid(k+1), freq, thirty)
+
+    flows = []
+    if mat and mat > today:
+        i, last = k, start
+        while last < mat:
+            lo, hi = grid(i), grid(i+1)
+            end    = min(hi, mat)
+            full   = last == lo and end == hi
+            flows.append((end, 1/freq if full
+                          else _accrual_years(last, end, lo, hi, freq, thirty)))
+            i, last = i+1, end
+    return min(start, today), accrued, flows
+
+def solve_irr(cost, flows, today):
+    """有效年利率（同 Excel XIRR）：讓未來現金流折現值等於成本"""
+    if cost <= 0 or not flows: return None
+    ts  = [((d-today).days/365, amt) for d, amt in flows]
+    npv = lambda r: sum(amt/(1+r)**t for t, amt in ts) - cost
+    lo, hi = -0.99, 10.0
+    if npv(lo) < 0 or npv(hi) > 0: return None
+    for _ in range(100):
+        mid = (lo+hi)/2
+        if npv(mid) > 0: lo = mid
+        else:            hi = mid
+    return (lo+hi)/2
+
+def calc_position(row, face, price, slip_pct, today):
+    """單筆試算。無法計算時回傳 {"error": 原因}"""
+    if not price: return {"error": "沒有價格，請手動輸入"}
+    mat = _to_date(row.get("Maturity Date"))
+    if mat and mat <= today: return {"error": "已到期"}
+    coupon = _num(row.get("Coupon (%)"))
+    rate, note = (coupon or 0)/100, ""
+    if coupon is None: note = "查無票面利率，以零息計算"
+    start, accrued_y, plan = None, 0.0, []
+    if rate:
+        res = coupon_plan(row, today)
+        if res is None: return {"error": "缺少配息日期，無法推算前手息"}
+        start, accrued_y, plan = res
+    base    = face * price / 100
+    slip    = base * slip_pct / 100
+    accrued = face * rate * accrued_y
+    total   = base + slip + accrued
+    flows   = [(d, face*rate*y) for d, y in plan] + [(mat, face)] if mat else None
+    irr     = solve_irr(total, flows, today) if flows else None
+    return {"base": base, "slip": slip, "accrued": accrued, "total": total,
+            "annual": face*rate, "cur_yield": face*rate/total*100,
+            "ytm": irr*100 if irr is not None else None,
+            "flows": flows, "start": start, "note": note}
+
+def sum_positions(positions, today):
+    """同幣別合計；有無到期日的債券時，到期殖利率為 None"""
+    out = {k: sum(p[k] for p in positions) for k in ("base","slip","accrued","total","annual")}
+    out["cur_yield"] = out["annual"]/out["total"]*100
+    out["ytm"] = out["profit"] = out["return"] = None
+    if all(p["flows"] for p in positions):
+        flows = [f for p in positions for f in p["flows"]]
+        irr   = solve_irr(out["total"], flows, today)
+        out["ytm"]    = irr*100 if irr is not None else None
+        out["profit"] = sum(a for _, a in flows) - out["total"]
+        out["return"] = out["profit"]/out["total"]*100
+    return out
 
 def build_history_df(hist):
     rows = hist.get("data") or []
@@ -420,7 +541,8 @@ with st.sidebar.expander("🔧 API 偵錯", expanded=False):
                   "Subordinated": subordinated_label(get_master_data(isin_d))})
 
 # Session state
-for k, v in [("rows",[]), ("cart",[]), ("ph_cache",{}), ("ph_selected",[])]:
+for k, v in [("rows",[]), ("cart",[]), ("ph_cache",{}), ("ph_selected",[]),
+             ("cart_inputs",{})]:
     if k not in st.session_state:
         st.session_state[k] = v
 
@@ -864,11 +986,91 @@ else:
                      "Coupon (%)": st.column_config.NumberColumn(format="%.3f%%"),
                      "Yield (%)":  st.column_config.NumberColumn(format="%.4f%%"),
                  })
+
+    # ── 購買試算 ─────────────────────────────────────────────────────────
+    today = datetime.now(tz=TZ_OFFSET).date()
+    st.markdown("#### 🧮 購買試算")
+    s1, s2 = st.columns([1,4])
+    with s1:
+        slip_pct = st.number_input("台灣滑價 (%)", 0.0, 20.0, 3.0, 0.1, key="slip_pct")
+    with s2:
+        st.caption(f"購買日：**{today}**（今天）。真實成本 = 面額×價格 + 滑價（價格的 {slip_pct:g}%）+ 前手息。"
+                   "價格可改成券商報價（若報價已含滑價，請把滑價設為 0）。")
+
+    calc_w   = [3, 1.7, 1.4, 1.5, 1.3, 1.3, 1.6, 1.4, 1.2, 1.2]
+    calc_hdr = ["債券", "面額", "價格", "債券成本", "滑價", "前手息",
+                "真實成本", "年息", "年殖利率", "到期殖利率"]
+    for col, h in zip(st.columns(calc_w), calc_hdr): col.markdown(f"**{h}**")
+
+    inputs    = st.session_state.cart_inputs      # 自行保存，避免重新搜尋後輸入值消失
+    positions = {}
+    calc_rows = []
+    for r in cart:
+        isin  = r["ISIN"]
+        saved = inputs.setdefault(isin, {"face": 0.0, "price": _num(r.get("Last Price"))})
+        for field in ("face", "price"):
+            if f"calc_{field}_{isin}" not in st.session_state:
+                st.session_state[f"calc_{field}_{isin}"] = saved[field]
+        cur  = str(r.get("Issue Currency","—"))
+        mini = _num(r.get("Min. Investment Amount"))
+        cols = st.columns(calc_w)
+        cols[0].markdown(f"{r['名稱']}  \n`{isin}` {cur}"
+                         + (f"・最低 {mini:,.0f}" if mini else ""))
+        face  = cols[1].number_input("面額", min_value=0.0, step=1000.0, format="%.0f",
+                                     key=f"calc_face_{isin}", label_visibility="collapsed")
+        price = cols[2].number_input("價格", min_value=0.0, step=0.1, format="%.3f",
+                                     key=f"calc_price_{isin}", label_visibility="collapsed")
+        inputs[isin] = {"face": face, "price": price}
+        extra = {"ISIN": isin, "面額": face or None, "試算價格": price}
+        if face:
+            pos = calc_position(r, face, price, slip_pct, today)
+            if "error" in pos:
+                cols[3].markdown(f"⚠️ {pos['error']}")
+            else:
+                positions.setdefault(cur, []).append(pos)
+                for col, k in zip(cols[3:8], ("base","slip","accrued","total","annual")):
+                    col.write(f"{pos[k]:,.2f}")
+                for col, k in zip(cols[8:], ("cur_yield","ytm")):
+                    col.write("—" if pos[k] is None else f"{pos[k]:.2f}%")
+                msgs = [pos["note"]] if pos["note"] else []
+                if mini and face < mini: msgs.append(f"面額低於最低投資額 {mini:,.0f}")
+                if pos["start"]: msgs.append(f"前手息自 {pos['start']} 起算")
+                if msgs: cols[0].caption("；".join(msgs))
+                extra.update({"債券成本": pos["base"], "滑價": pos["slip"], "前手息": pos["accrued"],
+                              "真實成本": pos["total"], "年息": pos["annual"],
+                              "年殖利率 (%)": pos["cur_yield"], "到期殖利率 (%)": pos["ytm"]})
+        calc_rows.append(extra)
+
+    n_calc = sum(len(v) for v in positions.values())
+    if not n_calc:
+        st.info("在上方輸入面額，就會計算成本與總和。")
+    else:
+        st.markdown("#### 💰 總和")
+        n_face = sum(1 for e in calc_rows if e["面額"])
+        if n_face > n_calc:
+            st.warning(f"有 {n_face-n_calc} 筆無法計算，未計入總和。")
+        if len(positions) > 1:
+            st.caption("不同幣別分開加總，未做匯率換算。")
+        for cur, plist in positions.items():
+            t  = sum_positions(plist, today)
+            pc = lambda v: "—" if v is None else f"{v:.2f}%"
+            m  = st.columns(5)
+            m[0].metric(f"總成本 ({cur})", f"{t['total']:,.2f}")
+            m[1].metric(f"總年息 ({cur})", f"{t['annual']:,.2f}")
+            m[2].metric("總年殖利率", pc(t["cur_yield"]), help="總年息 ÷ 總成本")
+            m[3].metric("總到期殖利率（年化）", pc(t["ytm"]),
+                        help="持有到期、含所有利息與到期還本的年化報酬率（同 Excel XIRR）")
+            m[4].metric("持有到期總報酬率", pc(t["return"]),
+                        help="（全部利息 + 到期還本 − 總成本）÷ 總成本，未年化")
+            st.caption(f"{cur}：債券成本 {t['base']:,.2f} + 滑價 {t['slip']:,.2f}"
+                       f" + 前手息 {t['accrued']:,.2f}")
+
+    export_df = cart_df[show_c].merge(pd.DataFrame(calc_rows), on="ISIN", how="left")
     ts = datetime.today().strftime("%Y%m%d_%H%M")
     ca, cb, cc, _ = st.columns([2,2,2,2])
     with ca:
         st.download_button("⬇️ CSV",
-            data=cart_df[show_c].to_csv(index=False).encode("utf-8-sig"),
+            data=export_df.to_csv(index=False).encode("utf-8-sig"),
             file_name=f"cart_{ts}.csv", mime="text/csv",
             type="primary", use_container_width=True)
     with cb:
@@ -876,11 +1078,16 @@ else:
                  for k, v in st.session_state.ph_cache.items()
                  if not v.empty}
         st.download_button("⬇️ Excel（含 Price History）",
-            data=to_excel(cart_df[show_c], h_dfs),
+            data=to_excel(export_df, h_dfs),
             file_name=f"cart_{ts}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             use_container_width=True)
     with cc:
-        if st.button("🗑️ 清空購物車", use_container_width=True):
+        def clear_cart():
+            # 一併取消上方表格的勾選，否則重跑時會立刻被加回來
+            for k in list(st.session_state.keys()):
+                if str(k).startswith("bond_cart_cb_"): st.session_state[k] = False
+                elif str(k).startswith(("calc_face_", "calc_price_")): del st.session_state[k]
             st.session_state.cart = []
-            st.rerun()
+            st.session_state.cart_inputs = {}
+        st.button("🗑️ 清空購物車", use_container_width=True, on_click=clear_cart)
