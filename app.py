@@ -1132,7 +1132,7 @@ else:
         cols = st.columns(calc_w)
         cols[0].markdown(f"{r['名稱']}  \n`{isin}` {cur}"
                          + (f"・最低 {mini:,.0f}" if mini else ""))
-        cols[10].button("🗑️", key=f"cart_rm_{isin}", help="從購物車移除這筆",
+        cols[10].button("🗑️", key=f"cart_rm_{isin}", type="tertiary", help="從購物車移除這筆",
                         on_click=remove_from_cart, args=(isin,))
         face  = cols[1].number_input("面額", min_value=0.0, step=1000.0, format="%.0f",
                                      key=f"calc_face_{isin}", label_visibility="collapsed")
